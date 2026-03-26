@@ -1,0 +1,223 @@
+import os
+import math
+import datetime
+from kivy.app import App
+from kivy.uix.boxlayout import BoxLayout
+from kivy.uix.gridlayout import GridLayout
+from kivy.uix.label import Label
+from kivy.uix.button import Button
+from kivy.uix.textinput import TextInput
+from kivy.uix.popup import Popup
+from kivy.uix.scrollview import ScrollView
+from kivy.clock import Clock
+from kivy.utils import platform
+from plyer import accelerometer, gps
+
+class StepCounter(App):
+    def build(self):
+        self.layout = BoxLayout(orientation='vertical', padding=20, spacing=15)
+
+        # 1. Step Display
+        self.step_label = Label(text="0", font_size='80sp', bold=True)
+        self.sub_label = Label(text="STEPS", font_size='20sp', color=(0.6, 0.6, 0.6, 1))
+        
+        # 2. Status & Location Display
+        self.info_label = Label(text="Status: Ready", font_size='16sp')
+        self.loc_btn = Button(text="Location: Tap to set manually", 
+                              font_size='14sp', size_hint_y=0.1,
+                              background_color=(0.2, 0.2, 0.2, 1))
+        self.loc_btn.bind(on_press=self.manual_location_popup)
+
+        # 3. Control Buttons (Start, Pause, Stop)
+        self.controls = GridLayout(cols=3, spacing=10, size_hint_y=0.2)
+        self.start_btn = Button(text="▶\nSTART", halign='center', background_color=(0.2, 0.8, 0.2, 1))
+        self.pause_btn = Button(text="||\nPAUSE", halign='center', background_color=(0.8, 0.8, 0.2, 1))
+        self.stop_btn = Button(text="■\nSTOP", halign='center', background_color=(0.8, 0.2, 0.2, 1))
+
+        self.start_btn.bind(on_press=self.start_tracking)
+        self.pause_btn.bind(on_press=self.pause_tracking)
+        self.stop_btn.bind(on_press=self.stop_and_save)
+
+        self.controls.add_widget(self.start_btn)
+        self.controls.add_widget(self.pause_btn)
+        self.controls.add_widget(self.stop_btn)
+
+        # 4. Lift & Stairs Row
+        self.vertical_controls = GridLayout(cols=2, spacing=10, size_hint_y=0.15)
+        self.lift_btn = Button(text="LIFT", background_color=(0.2, 0.6, 1, 1))
+        self.stairs_btn = Button(text="STAIRS", background_color=(1, 0.6, 0.2, 1))
+        self.lift_btn.bind(on_press=lambda x: self.show_floor_popup("Lift"))
+        self.stairs_btn.bind(on_press=lambda x: self.show_floor_popup("Stairs"))
+        self.vertical_controls.add_widget(self.lift_btn)
+        self.vertical_controls.add_widget(self.stairs_btn)
+
+        # 5. View Log Button
+        self.view_btn = Button(text="VIEW HISTORY", size_hint=(1, 0.1), background_color=(0.3, 0.3, 0.3, 1))
+        self.view_btn.bind(on_press=self.show_log_popup)
+
+        self.layout.add_widget(self.step_label); self.layout.add_widget(self.sub_label)
+        self.layout.add_widget(self.info_label); self.layout.add_widget(self.loc_btn)
+        self.layout.add_widget(self.controls); self.layout.add_widget(self.vertical_controls)
+        self.layout.add_widget(self.view_btn)
+
+        # Logic variables
+        self.is_running = False
+        self.steps = 0
+        self.lift_floors_total = 0
+        self.stairs_floors_total = 0
+        self.current_location = "Manual/Not Set"
+        self.threshold = 12.0 
+        self.filename = "step_data.txt"
+        
+        # Time variables
+        self.start_time = None
+
+        try: gps.configure(on_location=self.on_gps_location)
+        except: self.loc_btn.text = "GPS Not Supported - Tap to Type"
+        return self.layout
+
+    def start_tracking(self, instance):
+        if not self.is_running:
+            # Set start time if this is a fresh start (not a resume from pause)
+            if self.steps == 0 and self.lift_floors_total == 0 and self.stairs_floors_total == 0:
+                self.start_time = datetime.datetime.now()
+            
+            try:
+                accelerometer.enable(); Clock.schedule_interval(self.update_sensors, 1.0 / 20.0)
+                if self.current_location == "Manual/Not Set": gps.start()
+                self.is_running = True; self.info_label.text = "Status: Counting..."
+            except: self.info_label.text = "Sensor Error"
+
+    def stop_and_save(self, instance):
+        if self.start_time and (self.steps > 0 or self.lift_floors_total > 0 or self.stairs_floors_total > 0):
+            # CALCULATIONS
+            end_time = datetime.datetime.now()
+            duration = end_time - self.start_time
+            
+            # Format duration string
+            minutes, seconds = divmod(duration.seconds, 60)
+            duration_str = f"{minutes}m {seconds}s"
+            
+            walk_dist = self.steps * 0.3
+            lift_dist = self.lift_floors_total * 3.5
+            stairs_dist = self.stairs_floors_total * 9.6
+            total_dist = walk_dist + lift_dist + stairs_dist
+            
+            timestamp = end_time.strftime("%Y-%m-%d %H:%M")
+            log_entry = (f"[{timestamp}] Session Summary:\n"
+                         f" >> Loc: {self.current_location}\n"
+                         f" >> Time in Apt: {duration_str}\n"
+                         f" >> Steps: {self.steps} ({walk_dist:.1f}m)\n"
+                         f" >> Lift Floors: {self.lift_floors_total} ({lift_dist:.1f}m)\n"
+                         f" >> Stair Floors: {self.stairs_floors_total} ({stairs_dist:.1f}m)\n"
+                         f" >> TOTAL DISTANCE: {total_dist:.1f} meters\n"
+                         f"{'='*25}\n")
+            try:
+                with open(self.get_data_path(), "a") as f: f.write(log_entry)
+                self.info_label.text = "Saved!"
+            except: self.info_label.text = "Save Failed!"
+        
+        # Reset Session
+        self.is_running = False
+        self.steps, self.lift_floors_total, self.stairs_floors_total = 0, 0, 0
+        self.start_time = None
+        self.current_location = "Manual/Not Set"
+        self.loc_btn.text = "Location: Tap to set manually"; self.step_label.text = "0"
+        accelerometer.disable(); gps.stop(); Clock.unschedule(self.update_sensors)
+
+    # --- OTHER METHODS (POPUPS, LOGS, ETC) ---
+    def pause_tracking(self, instance):
+        if self.is_running: self.is_running = False; self.info_label.text = "Status: Paused"
+
+    def show_floor_popup(self, mode):
+        was_running = self.is_running; self.is_running = False
+        content = BoxLayout(orientation='vertical', padding=10, spacing=10)
+        floor_input = TextInput(hint_text="Number of Floors", multiline=False, input_filter='int')
+        confirm_btn = Button(text=f"Confirm {mode}", size_hint_y=0.4)
+        content.add_widget(Label(text=f"Entering {mode}. How many floors?"))
+        content.add_widget(floor_input); content.add_widget(confirm_btn)
+        popup = Popup(title=f'{mode}', content=content, size_hint=(0.8, 0.4))
+        def confirm(btn):
+            if floor_input.text:
+                val = int(floor_input.text)
+                if mode == "Lift": self.lift_floors_total += val
+                else: self.stairs_floors_total += val
+                self.is_running = was_running; popup.dismiss()
+        confirm_btn.bind(on_release=confirm); popup.open()
+
+    def show_log_popup(self, instance):
+        path = self.get_data_path()
+        content_layout = BoxLayout(orientation='vertical', padding=10, spacing=10)
+        log_text = "No history."
+        if os.path.exists(path):
+            with open(path, "r") as f: log_text = f.read()
+        scroll = ScrollView(size_hint=(1, 0.8))
+        label = Label(text=log_text, size_hint_y=None, halign='left', font_size='12sp')
+        label.bind(texture_size=label.setter('size'))
+        scroll.add_widget(label)
+        content_layout.add_widget(scroll)
+        btn_box = BoxLayout(size_hint_y=0.15, spacing=10)
+        clear_btn = Button(text="CLEAR LOG", background_color=(0.8, 0.2, 0.2, 1))
+        close_btn = Button(text="CLOSE")
+        btn_box.add_widget(clear_btn); btn_box.add_widget(close_btn)
+        content_layout.add_widget(btn_box)
+        popup = Popup(title='History Log', content=content_layout, size_hint=(0.95, 0.95))
+        close_btn.bind(on_release=popup.dismiss)
+        clear_btn.bind(on_release=lambda x: self.confirm_clear_popup(label))
+        popup.open()
+
+    def confirm_clear_popup(self, log_label):
+        content = BoxLayout(orientation='vertical', padding=10, spacing=10)
+        content.add_widget(Label(text="Clear all logs?"))
+        btn_layout = BoxLayout(spacing=10, size_hint_y=0.4)
+        yes_btn = Button(text="YES", background_color=(1, 0, 0, 1)); no_btn = Button(text="NO")
+        btn_layout.add_widget(yes_btn); btn_layout.add_widget(no_btn)
+        content.add_widget(btn_layout)
+        popup = Popup(title='Confirm', content=content, size_hint=(0.7, 0.3))
+        def clear_file(instance):
+            path = self.get_data_path()
+            if os.path.exists(path): os.remove(path)
+            log_label.text = "Cleared."; popup.dismiss()
+        yes_btn.bind(on_release=clear_file); no_btn.bind(on_release=popup.dismiss); popup.open()
+
+    def manual_location_popup(self, instance):
+        content = BoxLayout(orientation='vertical', padding=10, spacing=10)
+        addr_input = TextInput(hint_text="Enter Address", multiline=False)
+        save_btn = Button(text="Set Location", size_hint_y=0.4)
+        content.add_widget(Label(text="Manually Set Location:"))
+        content.add_widget(addr_input); content.add_widget(save_btn)
+        popup = Popup(title='Manual Location', content=content, size_hint=(0.9, 0.4))
+        def set_addr(btn):
+            if addr_input.text:
+                self.current_location = addr_input.text
+                self.loc_btn.text = f"Loc: {self.current_location}"; popup.dismiss()
+        save_btn.bind(on_release=set_addr); popup.open()
+
+    def on_gps_location(self, **kwargs):
+        lat, lon = kwargs.get('lat'), kwargs.get('lon')
+        self.current_location = f"Lat: {lat:.4f}, Lon: {lon:.4f}"
+        self.loc_btn.text = f"GPS Fix: {self.current_location}"; gps.stop()
+
+    def get_data_path(self):
+        if platform == 'android':
+            try:
+                from android.storage import app_storage_path
+                return os.path.join(app_storage_path(), self.filename)
+            except: return os.path.abspath(self.filename)
+        return os.path.abspath(self.filename)
+
+    def update_sensors(self, dt):
+        if not self.is_running: return
+        try:
+            accel_data = accelerometer.acceleration 
+            if not accel_data or None in accel_data: return
+            magnitude = math.sqrt(sum([val**2 for val in accel_data]))
+            if magnitude > self.threshold:
+                if not getattr(self, 'is_above_threshold', False):
+                    self.steps += 1; self.step_label.text = str(self.steps)
+                    self.is_above_threshold = True
+            elif magnitude < self.threshold - 1: self.is_above_threshold = False
+        except: pass
+
+if __name__ == '__main__':
+    StepCounter().run()
